@@ -1,0 +1,93 @@
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+
+# ── Konstanter ──────────────────────────────────────────
+rho        = 1.2
+cp         = 1005
+dt_h       = 5 / 60
+LAF_TERSKEL = 6000
+REDUKSJON  = 0.05
+DT_TERSKEL = 0.10        # K – minste signifikante ΔT (filtrerer kontroll-hysterese)
+
+# ── Last inn data ────────────────────────────────────────
+df = pd.read_csv("/home/jovyan/Bachelor/OR8/MastertidOR8.csv",
+                 sep=",", encoding="latin-1")
+df = df.iloc[3:8067].reset_index(drop=True)
+
+# ── Kolonneindekser ──────────────────────────────────────
+COL_TID, COL_SQ430, COL_RF430, COL_OMLUFT = 0, 10, 5, 17
+COL_RT430, COL_T_AGG, COL_T_OMLUFT        = 7, 23, 4
+
+tid       = pd.to_datetime(df.iloc[:, COL_TID], format="mixed", errors="coerce")
+SQ430     = pd.to_numeric(df.iloc[:, COL_SQ430],    errors="coerce")
+RF430     = pd.to_numeric(df.iloc[:, COL_RF430],    errors="coerce")
+V_omluft  = pd.to_numeric(df.iloc[:, COL_OMLUFT],   errors="coerce")
+RT430     = pd.to_numeric(df.iloc[:, COL_RT430],    errors="coerce")
+T_agg     = pd.to_numeric(df.iloc[:, COL_T_AGG],    errors="coerce")
+T_omluft  = pd.to_numeric(df.iloc[:, COL_T_OMLUFT], errors="coerce")
+
+gyldig     = (RF430 > 100) & (~RF430.isna())
+hvile_mask = gyldig & (RF430 <= LAF_TERSKEL)
+full_mask  = gyldig & (RF430 >  LAF_TERSKEL)
+
+# ── Nytt scenario: −5 % flow i hvile ─────────────────────
+RF430_ny    = RF430.copy()
+SQ430_ny    = SQ430.copy()
+V_omluft_ny = V_omluft.copy()
+RF430_ny.loc[hvile_mask]    *= (1 - REDUKSJON)
+SQ430_ny.loc[hvile_mask]    *= (1 - REDUKSJON)
+V_omluft_ny.loc[hvile_mask] *= (1 - REDUKSJON)
+
+# ── Hjelpefunksjon med ΔT-filter ─────────────────────────
+def beregn_energi(SQ, RF, Vom):
+    m_frisk  = SQ  * rho / 3600
+    m_omluft = Vom * rho / 3600
+    m_total  = RF  * rho / 3600
+    T_inn    = (m_frisk * T_agg + m_omluft * T_omluft) / m_total
+    dT       = RT430 - T_inn
+    # Filtrer ut målestøy: sett ΔT = 0 når |ΔT| < terskel
+    dT       = dT.where(dT.abs() >= DT_TERSKEL, 0.0)
+    P_kW     = m_total * cp * dT / 1000
+    P_kW     = P_kW.where(gyldig)
+    E_kWh    = P_kW * dt_h
+    return P_kW, E_kWh
+
+P_orig, E_orig = beregn_energi(SQ430,    RF430,    V_omluft)
+P_ny,   E_ny   = beregn_energi(SQ430_ny, RF430_ny, V_omluft_ny)
+
+# ── Resultater ───────────────────────────────────────────
+def oppsummering(maske, navn, E1, E2):
+    Ev1 = E1[maske & (E1 > 0)].sum();  Ek1 = E1[maske & (E1 < 0)].abs().sum()
+    Ev2 = E2[maske & (E2 > 0)].sum();  Ek2 = E2[maske & (E2 < 0)].abs().sum()
+    pct = (1 - Ev2/Ev1)*100 if Ev1 else 0
+    print(f"\n--- {navn} ---")
+    print(f"  Original:    E_varme = {Ev1:7.1f} kWh   E_kjøl = {Ek1:6.1f} kWh")
+    print(f"  Nytt (−5%):  E_varme = {Ev2:7.1f} kWh   E_kjøl = {Ek2:6.1f} kWh")
+    print(f"  Besparelse:  ΔE_varme = {Ev1-Ev2:6.1f} kWh ({pct:5.2f} %)")
+
+print(f"=== Datagrunnlag (ΔT-filter: |ΔT| < {DT_TERSKEL} K settes til 0) ===")
+print(f"Tidssteg i hvile:    {hvile_mask.sum()}  ({hvile_mask.sum()*dt_h:.1f} h)")
+print(f"Tidssteg i full LAF: {full_mask.sum()}  ({full_mask.sum()*dt_h:.1f} h)")
+
+print("\n" + "─"*80)
+print("ENERGIBEREGNING – OR8 (LAF) februar – RENSET (uten målestøy)")
+print("─"*80)
+oppsummering(hvile_mask, "Scenario 1 (hvile)", E_orig, E_ny)
+oppsummering(full_mask,  "Scenario 2 (full LAF, uendret)", E_orig, E_ny)
+oppsummering(gyldig,     "TOTALT", E_orig, E_ny)
+
+E_v_orig = E_orig[gyldig & (E_orig > 0)].sum()
+E_v_ny   = E_ny  [gyldig & (E_ny   > 0)].sum()
+E_k_orig = E_orig[gyldig & (E_orig < 0)].abs().sum()
+E_k_ny   = E_ny  [gyldig & (E_ny   < 0)].abs().sum()
+
+print("\n" + "─"*80)
+print(f"Total varmeenergi  – original:   {E_v_orig:7.1f} kWh")
+print(f"Total varmeenergi  – nytt:       {E_v_ny:7.1f} kWh")
+print(f"Total besparelse varme:          {E_v_orig - E_v_ny:7.1f} kWh "
+      f"({(1-E_v_ny/E_v_orig)*100 if E_v_orig else 0:.2f} %)")
+print(f"Total kjøleenergi  – original:   {E_k_orig:7.1f} kWh")
+print(f"Total kjøleenergi  – nytt:       {E_k_ny:7.1f} kWh")
+print("─"*80)
